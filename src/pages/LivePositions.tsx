@@ -60,6 +60,8 @@ export interface RawOrder {
   pcode?: string;
   avgprc?: number | string;
   parent1?: string;
+  mult?: number | string;
+  prcftr?: number | string;
 }
 
 export interface PositionDoc {
@@ -126,6 +128,11 @@ export interface PositionGroup {
   netbuyactualprice?: number;
   netsellactualprice?: number;
   prcftr?: number;
+  mult?: number;
+  // Rupee value of (1 unit of qty x 1 rupee of price). 1 for equity/NFO.
+  // For MCX/CDS where the exchange quotes price per quotation unit (e.g. GOLDM per 10g)
+  // this is mult * prcftr from the broker feed (GOLDM = 0.1).
+  valueFactor?: number;
   // Carry Forward attributes
   isCarryForward: boolean;
   isCfClosedToday: boolean;
@@ -141,6 +148,10 @@ export interface PositionGroup {
   docMtom: number;
   docPnl: number;
 }
+
+// Exchanges where the broker (Noren) reports qty in lots and price per quotation unit,
+// so contract value needs the `mult`/`prcftr` multiplier rather than lot size.
+const LOT_QTY_EXCHANGES = new Set(['MCX', 'CDS', 'BCD', 'NCDEX', 'NCO']);
 
 // Helper to map single letter Kambala/Shoonya product codes to standard labels (M -> NRML, I -> MIS, C -> CNC)
 export const formatProductCode = (pcode?: string): string => {
@@ -488,7 +499,7 @@ const LivePositions: React.FC = () => {
       url: `${API_BASE_URL}/api/method/frappe.client.get_list`,
       body: {
         doctype: 'Sky Order Feed',
-        fields: ['norenordno', 'uid', 'actid', 'token', 'qty', 'fillshares', 'ls', 'prc', 'flqty', 'flprc', 'status', 'exch', 'tsym', 'trantype', 'pcode', 'avgprc', 'parent1'],
+        fields: ['norenordno', 'uid', 'actid', 'token', 'qty', 'fillshares', 'ls', 'prc', 'flqty', 'flprc', 'status', 'exch', 'tsym', 'trantype', 'pcode', 'avgprc', 'parent1', 'mult', 'prcftr'],
         filters: serverFilters,
         or_filters: serverOrFilters.length > 0 ? serverOrFilters : undefined,
         limit_page_length: 5000
@@ -762,6 +773,10 @@ const LivePositions: React.FC = () => {
         g.tokenKey = tokenKey;
       }
       if (lotSize > 1) g.lotSize = lotSize;
+      const ordMult = parseFloat(String(ord.mult || "0"));
+      const ordPrcftr = parseFloat(String(ord.prcftr || "0"));
+      if (ordMult > 0) g.mult = ordMult;
+      if (ordPrcftr > 0) g.prcftr = ordPrcftr;
 
       if (trantype === 'B' || trantype === 'BUY') {
         g.dayBuyQty += executedQty;
@@ -815,6 +830,14 @@ const LivePositions: React.FC = () => {
       const isCarryForward = g.isCarryForward || g.cfNetQty !== 0 || g.cfBuyQty > 0 || g.cfSellQty > 0;
       const isCfClosedToday = isCarryForward && g.cfNetQty !== 0 && netQty === 0;
 
+      // Contract value multiplier from the broker feed: value = qty * price * mult * prcftr.
+      // e.g. GOLDM: qty in grams (lot 100) but price quoted per 10g -> mult*prcftr = 0.1.
+      let valueFactor = 1;
+      if (LOT_QTY_EXCHANGES.has((g.exch || '').toUpperCase()) && ((g.mult || 0) > 0 || (g.prcftr || 0) > 0)) {
+        const f = (g.mult || 1) * (g.prcftr || 1);
+        if (f > 0 && isFinite(f)) valueFactor = f;
+      }
+
       return {
         ...g,
         netQty,
@@ -824,6 +847,7 @@ const LivePositions: React.FC = () => {
         realizedPnl,
         isCarryForward,
         isCfClosedToday,
+        valueFactor,
         dayNetQty: g.dayBuyQty - g.daySellQty,
       };
     });
@@ -931,14 +955,15 @@ const LivePositions: React.FC = () => {
         avgPrice = p.avgPrice || p.cfBuyAvg || buyAvg || sellAvg || 0;
       }
 
-      const investedValue = absQty * avgPrice;
-      const currentValue = absQty * ltp;
+      const vf = p.valueFactor || 1;
+      const investedValue = absQty * avgPrice * vf;
+      const currentValue = absQty * ltp * vf;
 
-      // Exact formulas from reference implementation:
-      // Today PNL = (ltp * netQty) + (sellVolume - buyVolume)
-      // Net PNL = (ltp * netQty) + (sellVolumeNet - buyVolumeNet)
-      const dayMtm = (ltp * p.netQty) + (rawSellVolume - rawBuyVolume);
-      const liveMtm = (ltp * p.netQty) + (rawSellVolumeNet - rawBuyVolumeNet);
+      // Exact formulas from reference implementation (scaled by contract value multiplier):
+      // Today PNL = ((ltp * netQty) + (sellVolume - buyVolume)) * valueFactor
+      // Net PNL = ((ltp * netQty) + (sellVolumeNet - buyVolumeNet)) * valueFactor
+      const dayMtm = ((ltp * p.netQty) + (rawSellVolume - rawBuyVolume)) * vf;
+      const liveMtm = ((ltp * p.netQty) + (rawSellVolumeNet - rawBuyVolumeNet)) * vf;
 
       const liveMtmPercent = investedValue > 0 ? (liveMtm / investedValue) * 100 : 0;
       const isProfit = liveMtm >= 0;
@@ -952,6 +977,8 @@ const LivePositions: React.FC = () => {
         dayChangePercent,
         investedValue,
         currentValue,
+        buyVolume: rawBuyVolume * vf,
+        sellVolume: rawSellVolume * vf,
         liveMtm,
         dayMtm,
         liveMtmPercent,
@@ -990,10 +1017,11 @@ const LivePositions: React.FC = () => {
         const buyAvg = p.buyQty > 0 ? (p.buyVolume / p.buyQty) : p.buyAvg;
         const sellAvg = p.sellQty > 0 ? (p.sellVolume / p.sellQty) : p.sellAvg;
         const avgPrice = p.netQty > 0 ? (p.buyVolumeNet > 0 ? p.buyVolumeNet / p.buyQty : buyAvg) : (p.netQty < 0 ? (p.sellVolumeNet > 0 ? p.sellVolumeNet / p.sellQty : sellAvg) : (buyAvg || sellAvg || p.avgPrice));
-        const inv = absQty * avgPrice;
-        const curr = absQty * ltp;
-        const dayMtm = (ltp * p.netQty) + ((p.sellVolume || 0) - (p.buyVolume || 0));
-        const mtm = (ltp * p.netQty) + ((p.sellVolumeNet || 0) - (p.buyVolumeNet || 0));
+        const vf = p.valueFactor || 1;
+        const inv = absQty * avgPrice * vf;
+        const curr = absQty * ltp * vf;
+        const dayMtm = ((ltp * p.netQty) + ((p.sellVolume || 0) - (p.buyVolume || 0))) * vf;
+        const mtm = ((ltp * p.netQty) + ((p.sellVolumeNet || 0) - (p.buyVolumeNet || 0))) * vf;
         const mtmPct = inv > 0 ? (mtm / inv) * 100 : 0;
         return {
           'Account ID': p.actid,
@@ -1003,10 +1031,10 @@ const LivePositions: React.FC = () => {
           'Product': formatProductCode(p.pcode),
           'Buy Qty': p.buyQty,
           'Buy Avg': buyAvg,
-          'Buy Volume': p.buyVolume || 0,
+          'Buy Volume': (p.buyVolume || 0) * vf,
           'Sell Qty': p.sellQty,
           'Sell Avg': sellAvg,
-          'Sell Volume': p.sellVolume || 0,
+          'Sell Volume': (p.sellVolume || 0) * vf,
           'Net Qty': p.netQty,
           'LTP': ltp,
           'Invested Value': inv,
